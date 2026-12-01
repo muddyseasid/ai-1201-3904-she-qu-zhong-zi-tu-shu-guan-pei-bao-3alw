@@ -11,13 +11,15 @@ class Cultivation:
     days: int
     maximum_share: float
     max_storage_days: int
+    max_packs: int
 
 
 def settings(raw):
     return Cultivation(number(raw.get('base_temp',8),'base temperature',-10,45),
                        integer(raw.get('window_days',10),'sowing days',3,30),
                        number(raw.get('max_drawdown',.45),'available inventory share',.05,1),
-                       integer(raw.get('max_storage_days',120),'seed storage days',1,1000))
+                       integer(raw.get('max_storage_days',120),'seed storage days',1,1000),
+                       integer(raw.get('max_packs',500),'max packs per loan',1,5000))
 
 
 def daily_temperatures(values, start, horizon):
@@ -44,7 +46,13 @@ def thermal_budget(readings, floor, assume, horizon):
     return enough, 'steady_soil' if warm_days*2>=len(readings) else 'variable_soil'
 
 
-def seed_sample(record, requested):
+def seed_sample(record):
+    """Resolve a reported germination check.
+
+    Returns (rate, problem). A missing report yields (None, '') so the caller
+    keeps the requested packs: without a reported check no high default rate may
+    be assumed and no compensation is granted.
+    """
     measure = record.get('germination')
     if measure is None:
         return None, ''
@@ -56,8 +64,26 @@ def seed_sample(record, requested):
     fraction = (emerged+1)/(tests+2)
     if fraction<boundary:
         return fraction,'GERMINATION_TEST_BELOW_LIMIT'
-    needed = (requested+fraction-1e-9)//fraction
-    return fraction,'' if needed<=500 else 'ESTIMATED_DRAW_TOO_HIGH'
+    return fraction,''
+
+
+def draw_plan(record, demand, rule):
+    """Packs that must leave the library so the requested seedlings can emerge.
+
+    With a reported germination rate the draw is rounded up to whole packs;
+    without a report only the originally requested packs are drawn and no
+    default germination quota is assumed. The actual occupation (compensation
+    included) must stay within both the group share quota and the per-loan pack
+    ceiling, otherwise the basket is refused.
+    """
+    quality, problem = seed_sample(record)
+    if problem:
+        return None, problem
+    packs = demand if quality is None else int((demand+quality-1e-9)//quality)
+    if packs > rule.max_packs:
+        return None, 'LOAN_PACK_LIMIT'
+    return {'rate': quality, 'packs': packs, 'base_packs': demand,
+            'compensation_packs': packs-demand}, ''
 
 
 def rotation(record, requested):
@@ -76,10 +102,14 @@ def rotation(record, requested):
     return True
 
 
-def packet_receipt(row, requested, available, quality):
-    inventory = {'lot':row['key'],'allowed_draw':available,'requested_packs':requested}
-    if quality is not None:
-        inventory['germination_rate'] = round(quality,4)
+def packet_receipt(row, plan, available):
+    inventory = {'lot': row['key'], 'allowed_draw': available,
+                 'requested_packs': plan['base_packs'], 'issued_packs': plan['packs'],
+                 'compensation_packs': plan['compensation_packs']}
+    if plan['rate'] is not None:
+        inventory['germination_rate'] = round(plan['rate'], 4)
+    else:
+        inventory['germination'] = 'unreported'
     return inventory
 
 
@@ -105,14 +135,15 @@ def check(row, request, rule, route):
     demand = int(asked)
     lots = integer(record.get('sampler_stock',100),'sample stock',0,50000)
     allowed = int(lots*rule.maximum_share)
-    if demand>allowed:
-        return ItemAssessment.refuse('GARDEN_GROUP_SHARE_LIMIT')
-    viable, problem = seed_sample(record,demand)
+    plan, problem = draw_plan(record, demand, rule)
     if problem:
         return ItemAssessment.refuse(problem)
+    # Compensation packs occupy the shared seed library just like requested packs.
+    if plan['packs']>allowed:
+        return ItemAssessment.refuse('GARDEN_GROUP_SHARE_LIMIT')
     if not rotation(record,request.facets.get('prior_crop')):
         return ItemAssessment.refuse('CROP_ROTATION_WAIT')
-    issued = packet_receipt(row,demand,allowed,viable)
+    issued = packet_receipt(row,plan,allowed)
     issued['pickup_days'] = received_aslot(record.get('pickup_calendar',[]),when)
     packed = integer(record.get('packed_day',when),'packed day',0,when)
     if when-packed>rule.max_storage_days:
